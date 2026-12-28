@@ -1,0 +1,26 @@
+namespace library
+
+test "scan finds songs in folders, splits names and sorts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/sub/deep")?
+        for f in ["/m/b song.mp3", "/m/Abba - Dancing Queen.MP3", "/m/notes.txt", "/m/.hidden.mp3", "/m/sub/deep/سميرة سعيد - قال إيه.mp3", "/m/sub/- .mp3"] {
+            std.sys.Fs.write(f, [1u8])?
+        }
+        let songs = scan("/m")
+        assert songs.len() == 4
+        assert songs[1].title == "Dancing Queen"
+        assert songs[1].artist == "Abba"
+        assert songs[1].path == "/m/Abba - Dancing Queen.MP3"
+        assert songs[2].title == "b song"
+        assert songs[2].artist == ""
+        assert songs[3].artist == "سميرة سعيد"
+        assert scan("/nowhere").is_empty()
+    }
+}
+
+test "a search needs every word, in any case and order" {
+    let s = Song.from_file("x", "Justin Bieber - Confident (Lyrics)")
+    assert s.matches("")
+    assert s.matches("CONF just")
+    assert !s.matches("justin baby")
+}

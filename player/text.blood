@@ -1,0 +1,105 @@
+/// One line of text that may mix Arabic or Hebrew with left-to-right writing. On Linux `ui` lays out a whole text in
+/// one direction and joins no letters of its fallback font, so each stretch becomes a text of its own here.
+namespace player
+
+/// A font that joins Arabic letters. `main` registers it.
+const RTL_FACE: u8 = ui.FACE_USER
+const RTL_FONT: str = "DejaVu Sans"
+
+@derive(Copy, Eq, Show)
+enum Direction { Left, Right }
+
+/// The bytes `from..to` of a text, all written in one direction.
+@derive(Copy, Eq, Show)
+struct Run { from: u64, to: u64, direction: Direction }
+
+/// The direction a letter is written in: `.Right` is right to left. `.None` for signs and spaces.
+fn direction_of(c: u32) -> Option<Direction> {
+    if (c >= 0x590 && c < 0x900) || (c >= 0xfb1d && c < 0xfe00) || (c >= 0xfe70 && c < 0xff00) { return .Some(.Right) }
+    let ascii = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    if ascii || (c >= 0xc0 && c < 0x2000) || (c >= 0x2c00 && c < 0xfe00) { .Some(.Left) } else { .None }
+}
+
+/// Splits `text` into stretches, in the order they stand from left to right.
+///
+/// This is the part of the Unicode rules that names of songs need. The line has the direction of its first letter.
+/// Signs between two stretches go to the one in that direction, but a closing bracket stays with what it closes.
+fn runs(text: str) -> Vec<Run> {
+    let letters = lettered(text)
+    let base = if letters.is_empty() { Direction.Left } else { letters[0].direction }
+    let out: Vec<Run> = []
+    let done: u64 = 0
+    for next in letters {
+        let r = next
+        if done < r.from {
+            if r.direction == base && (out.is_empty() || out[out.len() - 1].direction != base) { r.from = done }
+            else { give_signs(mut out, done, r.from, base) }
+        }
+        out.push(r)
+        done = r.to
+    }
+    if done < text.len() { give_signs(mut out, done, text.len(), base) }
+    if base == .Right { out.reverse() }
+    out
+}
+
+/// The stretches from a first to a last letter of one direction, without the signs around them.
+fn lettered(text: str) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for (at, c) in text.char_indices() {
+        let .Some(direction) = direction_of(c) else { continue }
+        let to = at + text.decode_char(at).len
+        if !out.is_empty() && out[out.len() - 1].direction == direction { out[out.len() - 1].to = to }
+        else { out.push(Run { from: at, to, direction }) }
+    }
+    // A closing bracket after its stretch belongs to it.
+    for i in 0..out.len() {
+        let end = if i + 1 < out.len() { out[i + 1].from } else { text.len() }
+        if !text[out[i].from..out[i].to].contains("(") { continue }
+        let signs = text[out[i].to..end]
+        if (try signs.find(")")).ok() is .Some(at) { out[i].to += at + 1 }
+    }
+    out
+}
+
+/// Adds the signs `from..to` to the last stretch if it has the direction of the line, and as their own if not.
+fn give_signs(mut out: Vec<Run>, from: u64, to: u64, base: Direction) {
+    if !out.is_empty() && out[out.len() - 1].direction == base { out[out.len() - 1].to = to }
+    else { out.push(Run { from, to, direction: base }) }
+}
+
+fn run_font(r: Run, size: f32, face: u8) -> ui.Font { ui.Font.sized(size, if r.direction == .Right { RTL_FACE } else { face }) }
+
+fn line_width(mut v: ui.View<Msg>, text: str, size: f32, face: u8) -> f32 {
+    let width: f32 = 0.0
+    for r in runs(text) { width += v.measure_text(text[r.from..r.to], run_font(r, size, face)) }
+    width
+}
+
+/// `text`, or as much of its beginning as fits in `width`, with an ellipsis.
+fn fitted(mut v: ui.View<Msg>, text: str, width: f32, size: f32, face: u8) -> str {
+    if line_width(mut v, text, size, face) <= width { return text.clone() }
+    let ends: Vec<u64> = [0]
+    for (at, _c) in text.char_indices() { ends.push(at + text.decode_char(at).len) }
+    // The longest beginning that fits is between these.
+    let low: u64 = 0
+    let high = ends.len() - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        let part = "${text[0..ends[middle]].trim()}…"
+        if line_width(mut v, part, size, face) <= width { low = middle } else { high = middle - 1 }
+    }
+    "${text[0..ends[low]].trim()}…"
+}
+
+/// Draws `text` on one line, `width` points wide.
+fn line(mut v: ui.View<Msg>, key: str, text: str, width: f32, size: f32, face: u8, color: ui.Color) {
+    let shown = fitted(mut v, text, width, size, face)
+    v.row(key, ui.Box { w: .Fixed { pt: width }, align: .Center }) { mut v =>
+        let parts = runs(shown)
+        for i in 0..parts.len() {
+            let style = v.style(ui.Style { font: run_font(parts[i], size, face), color: .Some(color) })
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => v.text("run", shown[parts[i].from..parts[i].to], style) }
+        }
+    }
+}

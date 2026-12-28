@@ -1,0 +1,71 @@
+namespace engine
+
+/// The longest path Linux takes.
+const PATH_BYTES: u64 = 4096
+
+/// What the app wants to hear: the last song it loaded, from the frame it last jumped to. A new wish replaces
+/// the one before. Written by the app's thread and read by the decoder thread, without locks.
+struct Request {
+    /// Odd while the rest changes.
+    priv version: std.sync.Atomic<u64>
+    /// Counts loads and seeks.
+    priv ticket: std.sync.Atomic<u64>
+    /// The ticket of the last load.
+    priv load_ticket: std.sync.Atomic<u64>
+    priv frame: std.sync.Atomic<u64>
+    /// One byte in each. 0 bytes long if the path was too long.
+    priv path: Vec<std.sync.Atomic<u32>>
+    priv path_len: std.sync.Atomic<u64>
+}
+
+/// A `Request` as it was at one moment.
+struct Wish { priv ticket: u64, priv load_ticket: u64, priv frame: u64, priv path: Vec<u8> }
+
+fn Request.new() -> Request {
+    Request {
+        version: std.sync.Atomic.new(0u64)
+        ticket: std.sync.Atomic.new(0u64)
+        load_ticket: std.sync.Atomic.new(0u64)
+        frame: std.sync.Atomic.new(0u64)
+        path: std.Vec.zeroed_atomic_u32(PATH_BYTES)
+        path_len: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// App thread only, like `seek`.
+fn Request.load(r: Request, path: str) {
+    let version = r.version.load(.SeqCst)
+    r.version.store(version + 1, .SeqCst)
+    let len = if path.len() <= PATH_BYTES { path.len() } else { 0 }
+    for i in 0..len { r.path[i].store(path.byte(i).to_u32(), .SeqCst) }
+    r.path_len.store(len, .SeqCst)
+    r.frame.store(0, .SeqCst)
+    r.load_ticket.store(r.ticket.fetch_add(1, .SeqCst) + 1, .SeqCst)
+    r.version.store(version + 2, .SeqCst)
+}
+
+fn Request.seek(r: Request, frame: u64) {
+    let version = r.version.load(.SeqCst)
+    r.version.store(version + 1, .SeqCst)
+    r.frame.store(frame, .SeqCst)
+    let _ = r.ticket.fetch_add(1, .SeqCst)
+    r.version.store(version + 2, .SeqCst)
+}
+
+/// How many loads and seeks there were.
+fn Request.last_ticket(r: Request) -> u64 { r.ticket.load(.SeqCst) }
+
+fn Request.read(r: Request) -> Wish {
+    loop {
+        let version = r.version.load(.SeqCst)
+        let path: Vec<u8> = []
+        for i in 0..r.path_len.load(.SeqCst) { path.push(r.path[i].load(.SeqCst).to_u8()) }
+        let wish = Wish {
+            ticket: r.ticket.load(.SeqCst)
+            load_ticket: r.load_ticket.load(.SeqCst)
+            frame: r.frame.load(.SeqCst)
+            path
+        }
+        if version & 1 == 0 && r.version.load(.SeqCst) == version { return wish }
+    }
+}

@@ -1,0 +1,102 @@
+namespace engine
+
+/// Frames decoded at a time.
+const CHUNK: u64 = 2048
+/// How long to sleep while the ring is full. A request ends it early.
+const FULL_WAIT_MS: i64 = 100
+const IDLE_WAIT_MS: i64 = 60000
+
+/// The decoder thread's own state.
+struct Decoding {
+    priv track: Option<sound.Track> = .None
+    priv chunk: Vec<f32>
+    /// The part of `chunk` that is not in the ring yet, in frames.
+    priv from: u64 = 0
+    priv to: u64 = 0
+    /// All of the track is in the ring.
+    priv done: bool = true
+    /// The last ticket seen, and the last load.
+    priv ticket: u64 = 0
+    priv load_ticket: u64 = 0
+}
+
+fn Decoding.new() -> Decoding { Decoding { chunk: std.Vec.filled(CHUNK * 2, 0.0f32) } }
+
+/// Runs until `Player.quit`. Needs a thread of its own.
+pub fn decode_loop(p: Player) needs { sound.Source } {
+    let d = Decoding.new()
+    while !p.quitting.load(.SeqCst) {
+        d.obey(p)
+        if !d.fill(p) { sleep_until(p.wake_decoder, if d.done { IDLE_WAIT_MS } else { FULL_WAIT_MS }) }
+    }
+    if d.track is .Some(track) { sound.Source.close(track) }
+}
+
+/// Carries out the app's request if it is new.
+fn Decoding.obey(mut d: Decoding, p: Player) needs { sound.Source } {
+    if p.request.last_ticket() == d.ticket { return }
+    let wish = p.request.read()
+    d.ticket = wish.ticket
+    try {
+        let is_load = wish.load_ticket != d.load_ticket
+        if is_load {
+            d.load_ticket = wish.load_ticket
+            if d.track is .Some(old) { sound.Source.close(old) }
+            d.track = .None
+            let path = std.text.from_utf8(wish.path) catch { std.Malformed { .. } => fail sound.SourceError.CannotOpen }
+            d.track = .Some(sound.Source.open(path)?)
+        }
+        let .Some(track) = d.track else { fail sound.SourceError.CannotOpen }
+        let base = std.num.min(wish.frame, track.frames)
+        if !is_load || base > 0 { sound.Source.seek(track, base)? }
+        d.from = 0
+        d.to = 0
+        d.done = false
+        p.publish(wish.ticket, base, track.frames, track.sample_rate)
+    } catch {
+        sound.SourceError.CannotOpen | sound.SourceError.Decode { .. } => d.give_up(p, wish.ticket)
+    }
+}
+
+/// Decodes some of the track into the ring. Returns false if there is nothing to do now.
+fn Decoding.fill(mut d: Decoding, p: Player) -> bool needs { sound.Source } {
+    if d.done { return false }
+    let .Some(track) = d.track else { return false }
+    if d.from == d.to {
+        d.from = 0
+        // A song that breaks in the middle ends there.
+        d.to = sound.Source.read(track, mut d.chunk) ?? 0
+        if d.to == 0 {
+            d.done = true
+            p.end.store(p.ring.write_position(), .SeqCst)
+            p.wake_player.release(1)
+            return false
+        }
+    }
+    let pushed = p.ring.push(d.chunk.view_of()[(d.from * 2)..(d.to * 2)])
+    d.from += pushed
+    pushed > 0
+}
+
+/// Stops the song before, and reports that `ticket` cannot be played.
+fn Decoding.give_up(mut d: Decoding, p: Player, ticket: u64) {
+    d.done = true
+    p.failed.store(ticket, .SeqCst)
+    p.publish(ticket, 0, 0, p.sample_rate.load(.Relaxed))
+    p.end.store(p.ring.write_position(), .SeqCst)
+}
+
+/// Tells the playback thread that what comes next in the ring is frame `base` of the song for `ticket`, and
+/// that it should skip what is still there.
+fn Player.publish(p: Player, ticket: u64, base: u64, length: u64, sample_rate: u32) {
+    let version = p.version.load(.SeqCst)
+    p.version.store(version + 1, .SeqCst)
+    p.ticket.store(ticket, .SeqCst)
+    p.start.store(p.ring.write_position(), .SeqCst)
+    p.base.store(base, .SeqCst)
+    p.length.store(length, .SeqCst)
+    p.sample_rate.store(sample_rate, .SeqCst)
+    p.end.store(NOT_YET, .SeqCst)
+    p.version.store(version + 2, .SeqCst)
+    p.wake_player.release(1)
+}

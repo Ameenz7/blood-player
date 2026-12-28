@@ -1,0 +1,17 @@
+Package {
+    name: "player"
+    version: "0.1.0"
+    entry: "player.main"
+    deps: [
+        Dep { name: "sound", caps: [] }
+        Dep { name: "engine", caps: [] }
+        Dep { name: "spectrum", caps: [] }
+        Dep { name: "library", caps: [.Fs] }
+        Dep { name: "queue", caps: [] }
+        Dep { name: "mp3", caps: [], allow_ffi: true }
+        Dep { name: "alsa", caps: [], allow_ffi: true }
+        Dep { name: "frame", caps: [], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

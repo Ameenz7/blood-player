@@ -1,0 +1,64 @@
+/// The music player.
+///
+///     blood-player [FOLDER]
+///
+/// Without a folder it plays what is in ~/Music.
+namespace player
+
+const TITLE: str = "Blood Player"
+const FAST_MS: i64 = 33
+const SLOW_MS: i64 = 250
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let args = std.os.args()
+    let folder = if args.is_empty() { "${std.sys.Env.var("HOME") ?? "."}/Music" } else { args[0].clone() }
+    provide { mp3.Minimp3, mp3.Files, alsa.Alsa, alsa.Default, frame.WindowManager, std.tasks.PoolTasks, ui.WindowHost } {
+        let engine_player = engine.Player.new()
+        let ok = true
+        scope {
+            let decoding = fork { engine.decode_loop(engine_player) }
+            let playing = fork { engine.play_loop(engine_player) }
+            let state = State.new(library.scan(folder), folder, std.sys.Clock.now())
+            ok = show(engine_player, mut state)
+            engine_player.quit()
+            decoding.join_ok()
+            playing.join_ok()
+        }
+        if ok { 0 } else { 2 }
+    }
+}
+
+/// Runs the window until it is closed. Returns false if it cannot be opened.
+fn show(p: engine.Player, mut state: State) -> bool needs { ui.WindowHost, frame.WindowManager } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    r.font(RTL_FACE, RTL_FONT)
+    // The window opens hidden, loses its title bar, and is then shown.
+    while r.next(
+        mut state,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 960.0, h: 680.0 }, min: .Some(ui.Size { w: 720.0, h: 460.0 }), visible: s.ready }
+            })
+            if !s.ready { sh.every("open", std.time.millis(1), .Tick) }
+            // Often while something moves, and seldom otherwise.
+            if s.is_moving() { sh.every("fast", std.time.millis(FAST_MS), .Tick) } else { sh.every("slow", std.time.millis(SLOW_MS), .Tick) }
+        },
+        { _window, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds =>
+            if msg is .Minimize { frame.WindowManager.minimize() }
+            if msg is .Maximize { frame.WindowManager.maximize() }
+            s.update(p, move msg, mut cmds)
+        },
+    ) {
+        if !state.ready && r.is_open(ui.app.MAIN) {
+            let scale = if r.window(ui.app.MAIN) is .Some(info) { info.scale } else { 1.0 }
+            state.framed = frame.WindowManager.open(
+                (BAR_HEIGHT * scale).to_u32(), (BAR_RIGHT * scale).to_u32(), (EDGE * scale).to_u32()
+            ) != 0
+            state.ready = true
+            r.invalidate_all()
+        }
+    }
+    r.open_error_count() == 0
+}

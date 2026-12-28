@@ -1,0 +1,9 @@
+/// Lets the program draw its own title bar. The window manager still does the moving and resizing, so snapping to
+/// the sides of the screen works. See `shim.h`.
+namespace frame
+
+pub shareable extern service WindowManager {
+    fn open(bar_height: u32, bar_right: u32, edge: u32) -> i32 = "blood_frame_open";
+    fn minimize() = "blood_frame_minimize";
+    fn maximize() = "blood_frame_maximize";
+}

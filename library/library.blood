@@ -1,0 +1,55 @@
+/// Finds the songs in a folder. Only looks at names; opens no file.
+namespace library
+
+/// Folders deeper than this are left out.
+const MAX_DEPTH: u64 = 16
+
+pub struct Song {
+    pub path: str
+    pub title: str
+    /// Empty if the file name does not say.
+    pub artist: str
+    /// What a search looks in.
+    priv search: str
+}
+
+/// Every MP3 file in `folder` and the folders in it, by artist-and-title as the files are named. Hidden files,
+/// links to folders and folders that cannot be read are left out.
+pub fn scan(folder: str) -> Vec<Song> needs { std.sys.Fs } {
+    let songs: Vec<Song> = []
+    let folders: Vec<(str, u64)> = [(folder.clone(), 0)]
+    while (try folders.pop()).ok() is .Some((dir, depth)) {
+        let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if e.hidden || e.name.starts_with(".") { continue }
+            let path = "$dir/${e.name}"
+            if e.kind is .Dir {
+                if depth < MAX_DEPTH { folders.push((path, depth + 1)) }
+            } else if std.text.lower(e.name).ends_with(".mp3") {
+                songs.push(Song.from_file(path, e.name[0..(e.name.len() - 4)]))
+            }
+        }
+    }
+    songs.sort_by { a, b => a.search.cmp(b.search) }
+    songs
+}
+
+/// `name` is the file name without its ending. "Artist - Title" is split.
+fn Song.from_file(path: str, name: str) -> Song {
+    let clean = name.trim()
+    let search = std.text.lower(clean)
+    if (try clean.find(" - ")).ok() is .Some(at) {
+        let artist = clean[0..at].trim()
+        let title = clean[(at + 3)..clean.len()].trim()
+        if !artist.is_empty() && !title.is_empty() {
+            return Song { path: path.clone(), title, artist, search }
+        }
+    }
+    Song { path: path.clone(), title: clean.clone(), artist: "", search }
+}
+
+/// Whether each word of `query` is somewhere in the name.
+pub fn Song.matches(s: Song, query: str) -> bool {
+    for word in std.text.lower(query).split(" ") { if !s.search.contains(word) { return false } }
+    true
+}

@@ -1,0 +1,36 @@
+namespace spectrum
+
+priv fn sine(hz: f32, level: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..WINDOW { out.push(level * std.f32.sin(std.f32.TAU * hz * i.to_f32() / 48000.0)) }
+    out
+}
+
+priv fn loudest(bands: Vec<f32>) -> u64 {
+    let best: u64 = 0
+    for i in 0..bands.len() { if bands[i] > bands[best] { best = i } }
+    best
+}
+
+test "a tone lights the band that holds its pitch, at its level" {
+    let a = Analyzer.new()
+    let bands = std.Vec.filled(32, 0.0f32)
+    for hz in [100.0f32, 440.0, 1000.0, 5000.0, 12000.0] {
+        a.analyze(sine(hz, 1.0), 48000, mut bands)
+        let want = (32.0 * std.f32.ln(hz / 50.0) / std.f32.ln(320.0)).to_u64()
+        let got = loudest(bands)
+        assert got + 1 >= want && got <= want + 1
+        assert bands[got] > 0.97
+    }
+    // 35 dB down is halfway down the scale.
+    a.analyze(sine(1000.0, 0.017783), 48000, mut bands)
+    let half = bands[loudest(bands)]
+    assert half > 0.47 && half < 0.52
+}
+
+test "silence is empty" {
+    let a = Analyzer.new()
+    let bands = std.Vec.filled(32, 1.0f32)
+    a.analyze(std.Vec.filled(WINDOW, 0.0f32), 44100, mut bands)
+    for b in bands { assert b == 0.0 }
+}

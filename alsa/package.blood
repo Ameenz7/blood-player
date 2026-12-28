@@ -1,0 +1,10 @@
+Package {
+    name: "alsa"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "sound", caps: [] }]
+    ffi: Ffi {
+        symbols: ["snd_pcm_*"]
+        linux: Link { libs: ["asound"] }
+    }
+}

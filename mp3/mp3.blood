@@ -1,0 +1,59 @@
+/// MP3 files as a `sound.Source`, decoded by minimp3.
+namespace mp3
+
+pub shareable extern service Minimp3 {
+    fn open(path: std.ffi.CStr, mut info: Info) -> Option<Handle> = "blood_mp3_open";
+    fn read(file: Handle, @ptr mut into: [f32], count: u64) -> u64 = "blood_mp3_read";
+    fn seek(file: Handle, frame: u64) -> i32 = "blood_mp3_seek";
+    fn error(file: Handle) -> i32 = "blood_mp3_error";
+    fn close(file: Handle) = "blood_mp3_close";
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct Handle { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct Info { priv sample_rate: u32 = 0, priv channels: u32 = 0, priv frames: u64 = 0 }
+
+pub layer Files: sound.Source needs { Minimp3 } {
+    fn open(path: str) -> sound.Track fails { sound.SourceError } {
+        provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail sound.SourceError.CannotOpen }
+            let info = Info {}
+            let .Some(file) = Minimp3.open(name, mut info) else { fail sound.SourceError.CannotOpen }
+            sound.Track { handle: file.raw, channels: info.channels, sample_rate: info.sample_rate, frames: info.frames }
+        }
+    }
+
+    fn read(track: sound.Track, mut into: [f32]) -> u64 fails { sound.SourceError } {
+        let file = Handle { raw: track.handle }
+        let wanted = into.len() / 2 * track.channels.to_u64()
+        let got = Minimp3.read(file, mut into, wanted)
+        if got < wanted {
+            let code = Minimp3.error(file)
+            if code != 0 { fail sound.SourceError.Decode { code } }
+        }
+        if track.channels == 1 { spread_mono(mut into, got) }
+        got / track.channels.to_u64()
+    }
+
+    fn seek(track: sound.Track, frame: u64) fails { sound.SourceError } {
+        let code = Minimp3.seek(Handle { raw: track.handle }, frame)
+        if code != 0 { fail sound.SourceError.Decode { code } }
+    }
+
+    fn close(track: sound.Track) { Minimp3.close(Handle { raw: track.handle }) }
+}
+
+/// Turns the first `count` samples into as many stereo frames, from the back so that none is overwritten early.
+fn spread_mono(mut samples: [f32], count: u64) {
+    let i = count
+    while i > 0 {
+        i -= 1
+        let x = samples[i]
+        samples[i * 2] = x
+        samples[i * 2 + 1] = x
+    }
+}

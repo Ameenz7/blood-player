@@ -1,0 +1,177 @@
+namespace engine
+
+/// The most frames written at once.
+const BLOCK: u64 = 1024
+/// How long a change between silence and full volume takes. It keeps pauses and jumps from clicking.
+const FADE_SECONDS: f32 = 0.008
+const ROOM_WAIT_MS: i32 = 20
+const SOON_MS: i64 = 5
+const IDLE_MS: i64 = 500
+
+/// What the decoder thread published last.
+@derive(Copy)
+struct Segment {
+    priv version: u64 = 0
+    priv ticket: u64 = 0
+    /// Its place in the ring, and the frame of the song there.
+    priv start: u64 = 0
+    priv base: u64 = 0
+    priv sample_rate: u32 = 0
+}
+
+/// The playback thread's own state.
+struct Playing {
+    priv stream: Option<sound.Stream> = .None
+    /// What `stream` was opened with.
+    priv stream_rate: u32 = 0
+    priv now: Segment = Segment {}
+    priv block: Vec<f32>
+    /// The volume of the last frame.
+    priv gain: f32 = 0.0
+    priv tapped: u64 = 0
+    /// The output may run dry without that being an underrun.
+    priv may_run_dry: bool = true
+}
+
+/// When to take the next turn.
+@derive(Copy, Eq)
+enum Next { Now, Soon, WhenWoken }
+
+fn Playing.new() -> Playing { Playing { block: std.Vec.filled(BLOCK * 2, 0.0f32) } }
+
+/// Runs until `Player.quit`. Needs a thread of its own. While a song plays it takes no lock, allocates nothing
+/// and waits only for the output to have room.
+pub fn play_loop(p: Player) needs { sound.Output } {
+    let s = Playing.new()
+    while true {
+        let next = s.turn(p)
+        if p.quitting.load(.SeqCst) && next != .Now { break }
+        if next != .Now { sleep_until(p.wake_player, if next == .Soon { SOON_MS } else { IDLE_MS }) }
+    }
+    if s.stream is .Some(stream) { sound.Output.close(stream) }
+}
+
+fn Playing.turn(mut s: Playing, p: Player) -> Next needs { sound.Output } {
+    try { s.play_some(p)? } catch {
+        // Most likely the device is gone. `ready_stream` tries again.
+        sound.OutputError { code } => {
+            p.output_error.store(code, .Relaxed)
+            if s.stream is .Some(stream) { sound.Output.close(stream) }
+            s.stream = .None
+            s.gain = 0.0
+            .WhenWoken
+        }
+    }
+}
+
+fn Playing.play_some(mut s: Playing, p: Player) -> Next needs { sound.Output } fails { sound.OutputError } {
+    let next = p.published()
+    let changed = next.version != s.now.version
+    let at = p.ring.read_position()
+    // After a load or seek, only what was there before is left to fade out.
+    let ready = (if changed { next.start } else { p.ring.write_position() }) - at
+    let silence = changed || p.paused.load(.SeqCst) || p.quitting.load(.SeqCst)
+
+    if changed && (s.gain == 0.0 || ready == 0 || s.stream is .None) {
+        s.now = next
+        s.gain = 0.0
+        p.ring.release_to(next.start)
+        p.position.store(next.base, .Relaxed)
+        p.live.store(next.ticket, .SeqCst)
+        // It may sleep because the ring was full until now, and what the output still has does not last that long.
+        p.wake_decoder.release(1)
+        return .Now
+    }
+    if silence && s.gain == 0.0 {
+        s.may_run_dry = true
+        return if s.report(p, at) == 0 { .WhenWoken } else { .Soon }
+    }
+    if s.now.ticket == 0 { return .WhenWoken }
+    if ready == 0 {
+        if p.end.load(.SeqCst) != at { return .Soon }
+        s.may_run_dry = true
+        if s.stream is .Some(stream) { sound.Output.start(stream) }
+        if s.report(p, at) > 0 { return .Soon }
+        s.gain = 0.0
+        p.finished.store(s.now.ticket, .SeqCst)
+        return .WhenWoken
+    }
+
+    let stream = s.ready_stream(p)?
+    let room = sound.Output.wait(stream, ROOM_WAIT_MS)?
+    if room.ran_dry && !s.may_run_dry { let _ = p.underruns.fetch_add(1, .Relaxed) }
+    let count = std.num.min(std.num.min(room.frames, ready), BLOCK)
+    if count == 0 { return .Now }
+    count = s.mix(p, at, count, if silence { .None } else { .Some(std.f32.from_bits(p.volume.load(.Relaxed))) })
+    let wrote = sound.Output.write(stream, s.block.view_of()[0..(count * 2)])?
+    if wrote > 0 { s.may_run_dry = false }
+    s.remember(p, at, wrote)
+    p.ring.release_to(at + wrote)
+    let _ = s.report(p, at + wrote)
+    .Now
+}
+
+/// Puts up to `count` frames in `block`, moving gently to `volume`, or to a stop if that is `.None`. Returns how
+/// many frames it made: fewer if it stopped.
+fn Playing.mix(mut s: Playing, p: Player, at: u64, count: u64, volume: Option<f32>) -> u64 {
+    let target = volume ?? 0.0
+    let step = 1.0 / (FADE_SECONDS * s.stream_rate.to_f32())
+    for i in 0..count {
+        let (left, right) = p.ring.frame(at + i)
+        s.gain = if s.gain < target { std.f32.min(s.gain + step, target) } else { std.f32.max(s.gain - step, target) }
+        s.block[i * 2] = left * s.gain
+        s.block[i * 2 + 1] = right * s.gain
+        if s.gain == 0.0 && volume is .None { return i + 1 }
+    }
+    count
+}
+
+/// Keeps `count` played frames for `recent_sound`.
+fn Playing.remember(mut s: Playing, p: Player, at: u64, count: u64) {
+    for i in 0..count {
+        let (left, right) = p.ring.frame(at + i)
+        p.tap[(s.tapped + i) & (TAP_FRAMES - 1)].store(((left + right) * 0.5).to_bits(), .Relaxed)
+    }
+    s.tapped += count
+}
+
+/// Publishes what is being heard now that the ring is read up to `at`. Returns how many frames are still to be heard.
+fn Playing.report(s: Playing, p: Player, at: u64) -> u64 needs { sound.Output } {
+    let .Some(stream) = s.stream else { return 0 }
+    let waiting = sound.Output.delay(stream)
+    p.heard.store(s.tapped - std.num.min(waiting, s.tapped), .Release)
+    // Right after a jump, the output still plays what came before it.
+    let since = at - s.now.start
+    p.position.store(s.now.base + since - std.num.min(waiting, since), .Relaxed)
+    waiting
+}
+
+/// The open output, at the sample rate of the song.
+fn Playing.ready_stream(mut s: Playing, p: Player) -> sound.Stream needs { sound.Output } fails { sound.OutputError } {
+    if s.stream is .Some(stream) {
+        if s.stream_rate == s.now.sample_rate { return stream }
+        sound.Output.close(stream)
+        s.stream = .None
+    }
+    let stream = sound.Output.open(s.now.sample_rate)?
+    s.stream = .Some(stream)
+    s.stream_rate = s.now.sample_rate
+    s.may_run_dry = true
+    p.output_error.store(0, .Relaxed)
+    stream
+}
+
+/// Reads what the decoder thread published, whole.
+fn Player.published(p: Player) -> Segment {
+    loop {
+        let version = p.version.load(.SeqCst)
+        let got = Segment {
+            version
+            ticket: p.ticket.load(.SeqCst)
+            start: p.start.load(.SeqCst)
+            base: p.base.load(.SeqCst)
+            sample_rate: p.sample_rate.load(.SeqCst)
+        }
+        if version & 1 == 0 && p.version.load(.SeqCst) == version { return got }
+    }
+}

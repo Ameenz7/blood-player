@@ -1,0 +1,73 @@
+/// The engine without a window. Plays a file, and does what each line on standard input says:
+///
+///     pause | play | seek SECONDS | volume 0..1 | load FILE | status | bars | quit
+namespace demo
+
+const HELP: str = "pause | play | seek SECONDS | volume 0..1 | load FILE | status | bars | quit"
+const BARS: u64 = 32
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: demo FILE, then on standard input: $HELP")
+        return 2
+    }
+    provide { mp3.Minimp3, mp3.Files, alsa.Alsa, alsa.Default, std.tasks.PoolTasks } {
+        let player = engine.Player.new()
+        scope {
+            let decoding = fork { engine.decode_loop(player) }
+            let playing = fork { engine.play_loop(player) }
+            player.load(args[0])
+            obey_input(player)
+            player.quit()
+            decoding.join_ok()
+            playing.join_ok()
+        }
+    }
+    0
+}
+
+fn obey_input(player: engine.Player) needs { std.sys.Stdio } {
+    let input = std.bytes.Bytes.zeroed(0)
+    let analyzer = spectrum.Analyzer.new()
+    while true {
+        input.clear()
+        let got = std.sys.Stdio.read_in(mut input) ?? 0
+        if got == 0 { return }
+        let text = input.to_str() catch { std.Malformed { .. } => continue }
+        for line in text.trim().split("\n") {
+            if line == "quit" { return }
+            obey(player, line, mut analyzer)
+        }
+    }
+}
+
+fn obey(player: engine.Player, line: str, mut analyzer: spectrum.Analyzer) needs { std.sys.Stdio } {
+    let space = line.find(" ") ?? line.len()
+    let verb: view str = line[0..space]
+    let rest: view str = line[space..line.len()].trim()
+    let s = player.status()
+    match verb {
+        "pause" => player.pause(true)
+        "play" => player.pause(false)
+        "load" => player.load(rest)
+        "volume" => player.set_volume(std.num.parse_f32(rest) ?? 1.0)
+        "seek" => {
+            let seconds = std.num.parse_f32(rest) ?? 0.0
+            player.seek((std.f32.max(seconds, 0.0) * s.sample_rate.to_f32()).to_u64())
+        }
+        "status" => std.sys.Stdio.eprintln(
+            "${s.state} frame ${s.position} of ${s.length} at ${s.sample_rate} Hz, ${s.underruns} underruns, output error ${s.output_error}"
+        )
+        "bars" => {
+            let recent = std.Vec.filled(spectrum.WINDOW, 0.0f32)
+            player.recent_sound(mut recent)
+            let bands = std.Vec.filled(BARS, 0.0f32)
+            analyzer.analyze(recent, std.num.max(s.sample_rate, 1), mut bands)
+            let out = ""
+            for b in bands { out.push(["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][(b * 8.0).to_u64()]) }
+            std.sys.Stdio.eprintln(out)
+        }
+        _ => std.sys.Stdio.eprintln(HELP)
+    }
+}

@@ -1,0 +1,4 @@
+Workspace {
+    members: ["sound", "mp3", "alsa", "spectrum", "engine", "library", "queue", "frame", "player", "demo"]
+    toolchain: "0.0.26"
+}

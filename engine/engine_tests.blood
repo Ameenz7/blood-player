@@ -1,0 +1,270 @@
+/// The engine against a fake decoder, whose sample at frame `n` is `n / 2^20`, and a fake output that keeps
+/// what it is given.
+namespace engine
+
+const SCALE: f32 = 1048576.0
+const TAPE_FRAMES: u64 = 262144
+const CARD_FRAMES: u64 = 4096
+/// Leaves the card something to play.
+const SOME: u64 = 3000
+
+/// A sound card that plays only when `tick` says so.
+struct Card {
+    priv tape: Vec<std.sync.Atomic<u32>>
+    priv written: std.sync.Atomic<u64>
+    priv heard: std.sync.Atomic<u64>
+    priv opened: std.sync.Atomic<u64>
+    /// Plays by itself, as fast as it is asked for room.
+    priv runs: bool
+}
+
+fn Card.new(runs: bool) -> Card {
+    Card {
+        tape: std.Vec.zeroed_atomic_u32(TAPE_FRAMES)
+        written: std.sync.Atomic.new(0u64)
+        heard: std.sync.Atomic.new(0u64)
+        opened: std.sync.Atomic.new(0u64)
+        runs
+    }
+}
+
+fn Card.tick(c: Card, frames: u64) {
+    let heard = c.heard.load(.SeqCst)
+    c.heard.store(std.num.min(heard + frames, c.written.load(.SeqCst)), .SeqCst)
+}
+
+fn Card.queued(c: Card) -> u64 { c.written.load(.SeqCst) - c.heard.load(.SeqCst) }
+
+fn Card.take(c: Card, samples: [f32]) -> u64 {
+    let at = c.written.load(.SeqCst)
+    let count = samples.len() / 2
+    for i in 0..count { if at + i < TAPE_FRAMES { c.tape[at + i].store(samples[i * 2].to_bits(), .SeqCst) } }
+    c.written.store(at + count, .SeqCst)
+    count
+}
+
+fn Card.sample(c: Card, at: u64) -> f32 { std.f32.from_bits(c.tape[at].load(.SeqCst)) }
+
+layer FakeCard(move shared: std.sync.Shared<Card>): sound.Output {
+    fn open(_sample_rate: u32) -> sound.Stream fails { sound.OutputError } {
+        sound.Stream { handle: shared.with { c => c.opened.fetch_add(1, .SeqCst) } + 1 }
+    }
+    fn wait(_stream: sound.Stream, _timeout_ms: i32) -> sound.Room fails { sound.OutputError } {
+        shared.with { c =>
+            if c.runs { c.tick(512) }
+            sound.Room { frames: CARD_FRAMES - c.queued(), ran_dry: c.queued() == 0 }
+        }
+    }
+    fn write(_stream: sound.Stream, samples: [f32]) -> u64 fails { sound.OutputError } { shared.with { c => c.take(samples) } }
+    fn start(_stream: sound.Stream) { shared.with { c => if c.runs { c.tick(CARD_FRAMES) } } }
+    fn delay(_stream: sound.Stream) -> u64 { shared.with { c => c.queued() } }
+    fn close(_stream: sound.Stream) { () }
+}
+
+/// Paths are the length of the song in frames; anything else does not open. Counts its frames in `at`.
+layer Ramp(move at: std.sync.Atomic<u64>): sound.Source {
+    fn open(path: str) -> sound.Track fails { sound.SourceError } {
+        let frames = path.parse_u64() catch { _ => fail sound.SourceError.CannotOpen }
+        at.store(0, .SeqCst)
+        sound.Track { handle: 1, channels: 2, sample_rate: 48000, frames }
+    }
+    fn read(track: sound.Track, mut into: [f32]) -> u64 fails { sound.SourceError } {
+        let from = at.load(.SeqCst)
+        let count = std.num.min(into.len() / 2, track.frames - from)
+        for i in 0..count {
+            into[i * 2] = (from + i).to_f32() / SCALE
+            into[i * 2 + 1] = (from + i).to_f32() / SCALE
+        }
+        at.store(from + count, .SeqCst)
+        count
+    }
+    fn seek(_track: sound.Track, frame: u64) fails { sound.SourceError } { at.store(frame, .SeqCst) }
+    fn close(_track: sound.Track) { () }
+}
+
+fn written(card: std.sync.Shared<Card>) -> u64 { card.with { c => c.written.load(.SeqCst) } }
+
+fn sample(card: std.sync.Shared<Card>, at: u64) -> f32 { card.with { c => c.sample(at) } }
+
+/// Takes turns until the card is full or there is nothing to play.
+fn settle(mut d: Decoding, mut s: Playing, p: Player, card: std.sync.Shared<Card>) needs { sound.Source, sound.Output } {
+    for _ in 0..400 {
+        d.obey(p)
+        let _ = d.fill(p)
+        let queued = card.with { c => c.queued() }
+        if queued < CARD_FRAMES || s.now.ticket != p.request.last_ticket() {
+            let _ = s.turn(p)
+        }
+    }
+}
+
+test "every frame arrives once and in order" {
+    let shared = std.sync.Shared.new(Card.new(false))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()) } {
+        let p = Player.new()
+        let d = Decoding.new()
+        let s = Playing.new()
+        p.load("150000")
+        for _ in 0..200 { settle(mut d, mut s, p, shared); shared.with { c => c.tick(SOME) } }
+        assert written(shared) == 150000
+        // The first frames fade in.
+        for i in 400..150000u64 { assert sample(shared, i) == i.to_f32() / SCALE }
+        assert p.status().state is .Ended
+        assert p.status().position == 150000
+        assert p.status().underruns == 0
+    }
+}
+
+test "a seek is exact, drops what was queued, and reports where it is heard" {
+    let shared = std.sync.Shared.new(Card.new(false))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()) } {
+        let p = Player.new()
+        let d = Decoding.new()
+        let s = Playing.new()
+        p.load("500000")
+        settle(mut d, mut s, p, shared)
+        assert p.status().position == 0
+        shared.with { c => c.tick(1000) }
+        let _ = s.turn(p)
+        assert p.status().position == 1000
+
+        p.seek(300000)
+        assert p.status().state is .Loading
+        // The decoder finds the ring full and goes to sleep. Making room must wake it, or the output runs dry.
+        d.obey(p)
+        while d.fill(p) { }
+        while p.wake_decoder.try_acquire_one() { }
+        shared.with { c => c.tick(SOME) }
+        for _ in 0..3 { let _ = s.turn(p) }
+        assert p.wake_decoder.available_permits() > 0
+        for _ in 0..6 { shared.with { c => c.tick(SOME) }; settle(mut d, mut s, p, shared) }
+        assert p.status().state is .Playing
+        let end = written(shared)
+        let last = (sample(shared, end - 1) * SCALE).to_u64()
+        // Right after the jump come only frames from the new place, without gaps.
+        let jump: u64 = 0
+        for i in 1..end { if sample(shared, i) * SCALE > 200000.0 && jump == 0 { jump = i } }
+        assert jump > 0
+        for i in (jump + 400)..end { assert sample(shared, i) == sample(shared, i - 1) + 1.0 / SCALE }
+        // It fades in from the exact frame: the unfaded ones count back to it.
+        let silent_start = last - (end - 1 - jump)
+        assert silent_start >= 300000 && silent_start < 300400
+        assert p.status().position == last + 1 - CARD_FRAMES
+    }
+}
+
+test "a pause fades out, holds the place, and is no underrun" {
+    let shared = std.sync.Shared.new(Card.new(false))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()) } {
+        let p = Player.new()
+        let d = Decoding.new()
+        let s = Playing.new()
+        p.load("500000")
+        settle(mut d, mut s, p, shared)
+        p.pause(true)
+        shared.with { c => c.tick(SOME) }
+        settle(mut d, mut s, p, shared)
+        let held = written(shared)
+        assert sample(shared, held - 1) == 0.0
+        shared.with { c => c.tick(CARD_FRAMES) }
+        settle(mut d, mut s, p, shared)
+        assert written(shared) == held
+        assert p.status().state is .Paused
+        assert p.status().position == held
+
+        p.pause(false)
+        settle(mut d, mut s, p, shared)
+        assert sample(shared, held + 1000) == (held + 1000).to_f32() / SCALE
+        assert p.status().underruns == 0
+        // Without a pause, running dry counts.
+        shared.with { c => c.tick(CARD_FRAMES) }
+        let _ = s.turn(p)
+        assert p.status().underruns == 1
+    }
+}
+
+test "a bad file stops the song, and the next one plays" {
+    let shared = std.sync.Shared.new(Card.new(false))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()) } {
+        let p = Player.new()
+        let d = Decoding.new()
+        let s = Playing.new()
+        assert p.status().state is .Idle
+        p.load("100000")
+        settle(mut d, mut s, p, shared)
+        p.load("nope")
+        for _ in 0..3 { shared.with { c => c.tick(SOME) }; settle(mut d, mut s, p, shared) }
+        assert p.status().state is .Failed
+        p.load("100000")
+        for _ in 0..3 { shared.with { c => c.tick(SOME) }; settle(mut d, mut s, p, shared) }
+        assert p.status().state is .Playing
+    }
+}
+
+test "the spectrum gets what is heard, whatever the volume" {
+    let shared = std.sync.Shared.new(Card.new(false))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()) } {
+        let p = Player.new()
+        let d = Decoding.new()
+        let s = Playing.new()
+        p.set_volume(0.0)
+        p.load("500000")
+        for _ in 0..10 { shared.with { c => c.tick(SOME) }; settle(mut d, mut s, p, shared) }
+        let recent = std.Vec.filled(2048, 0.0f32)
+        p.recent_sound(mut recent)
+        let heard = p.status().position
+        assert heard > 8000
+        for i in 0..2048u64 { assert recent[i] == (heard - 2048 + i).to_f32() / SCALE }
+    }
+}
+
+test "playing allocates nothing" {
+    let shared = std.sync.Shared.new(Card.new(true))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()) } {
+        let p = Player.new()
+        let d = Decoding.new()
+        let s = Playing.new()
+        p.load("500000")
+        for _ in 0..50 { d.obey(p); let _ = d.fill(p); let _ = s.turn(p) }
+        let before = std.perf.heap_allocs()
+        for _ in 0..200 { let _ = d.fill(p); let _ = s.turn(p) }
+        assert std.perf.heap_allocs() == before
+        assert written(shared) > 60000
+    }
+}
+
+/// Real threads, with loads, seeks and pauses as fast as they go.
+test "the loops survive a hurried user" {
+    let shared = std.sync.Shared.new(Card.new(true))
+    defer std.sync.Shared.release(move shared)
+    provide { Ramp(std.sync.Atomic.new(0u64)), FakeCard(shared.share()), std.tasks.PoolTasks } {
+        let p = Player.new()
+        scope {
+            let decoding = fork { decode_loop(p) }
+            let playing = fork { play_loop(p) }
+            for i in 0..3000u64 {
+                if i % 7 == 0 { p.load("400000") } else { p.seek(i * 100) }
+                p.pause(i % 3 == 0)
+                let _ = p.status()
+            }
+            p.pause(false)
+            p.load("100000")
+            let waited: u64 = 0
+            while !(p.status().state is .Ended) && waited < 5000 {
+                std.tasks.sleep(std.time.millis(1)) ?? ()
+                waited += 1
+            }
+            p.quit()
+            decoding.join_ok()
+            playing.join_ok()
+        }
+        assert p.status().state is .Ended
+        assert p.status().position == 100000
+    }
+}

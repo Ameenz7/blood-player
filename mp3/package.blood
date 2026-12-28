@@ -1,0 +1,10 @@
+Package {
+    name: "mp3"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "sound", caps: [] }]
+    ffi: Ffi {
+        symbols: ["blood_mp3_*"]
+        common: Link { c_sources: ["shim.c"], c_flags: ["-O2"] }
+    }
+}

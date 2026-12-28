@@ -1,0 +1,168 @@
+namespace player
+
+const BACKGROUND: u32 = 0x0c0809
+const PANEL: u32 = 0x150e10
+const LINE: u32 = 0x2a1a1d
+const TEXT: u32 = 0xf4eaea
+const DIM: u32 = 0x9a8587
+const RED: u32 = 0xe5162d
+const DARK_RED: u32 = 0x6d0a16
+
+const SIDE: f32 = 24.0
+const GAP: f32 = 16.0
+const BAR_HEIGHT: f32 = 44.0
+const SEARCH_WIDTH: f32 = 200.0
+/// The right part of the top bar, with the search box and the buttons. The rest moves the window.
+const BAR_RIGHT: f32 = SEARCH_WIDTH + BUTTON * 3.0 + GAP * 2.0
+/// How deep the edges are that resize the window.
+const EDGE: f32 = 5.0
+const BLOOD_HEIGHT: f32 = 150.0
+
+fn ink(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn search_id() -> ui.Id { ui.key("root").child("header").child("search") }
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let root = v.style(ui.Style { bg: .Some(ink(BACKGROUND)), color: .Some(ink(TEXT)) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        header(s, mut v)
+        blood(s, mut v, width)
+        songs(s, mut v, width)
+        controls(s, mut v, width)
+    }
+    v.key(.Space, ui.Mods {}, .PlayPause)
+    v.key(.Left, ui.Mods {}, .SeekBy { forward: false })
+    v.key(.Right, ui.Mods {}, .SeekBy { forward: true })
+    v.key(.Up, ui.Mods {}, .VolumeBy { up: true })
+    v.key(.Down, ui.Mods {}, .VolumeBy { up: false })
+    v.key(.Char { ch: 'n' }, ui.Mods {}, .Skip)
+    v.key(.Char { ch: 'p' }, ui.Mods {}, .Back)
+    v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
+    v.key(.Char { ch: 's' }, ui.Mods {}, .Shuffle)
+    v.key(.Char { ch: 'r' }, ui.Mods {}, .Repeat)
+    v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+    v.key(.Escape, ui.Mods {}, .LeaveSearch)
+}
+
+fn header(s: State, mut v: ui.View<Msg>) {
+    let bar = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets { left: SIDE, right: GAP / 2.0 } })
+    let name = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ink(RED)) })
+    let box = v.style(ui.Style {
+        bg: .Some(ink(BACKGROUND)), color: .Some(ink(TEXT)), corners: .Capsule, pad: ui.Insets.xy(14.0, 4.0)
+    })
+    v.row("header", ui.Box { h: .Fixed { pt: BAR_HEIGHT }, gap: GAP / 2.0, align: .Center, style: bar }) { mut v =>
+        v.text("name", "Blood Player", name)
+        v.space()
+        v.text_field("search", "Search", s.search, ui.FieldSpec { w: .Fixed { pt: SEARCH_WIDTH }, h: .Fixed { pt: 28.0 }, style: box }) { move change =>
+            Msg.Search { change }
+        }
+        if s.framed {
+            v.row("window", ui.Box { w: .Hug }) { mut v =>
+                icon_button(mut v, "minimize", "Minimize", .Minimize, false, .Minimize)
+                icon_button(mut v, "maximize", "Maximize", .Maximize, false, .Maximize)
+                icon_button(mut v, "close", "Close", .Close, false, .Close)
+            }
+        }
+    }
+}
+
+/// The spectrum, as blood running down from the header.
+fn blood(s: State, mut v: ui.View<Msg>, width: f32) {
+    let step = width / BARS.to_f32()
+    v.canvas_static("blood", ui.Size { w: width, h: BLOOD_HEIGHT }) { mut c =>
+        for i in 0..BARS {
+            let level = s.bars[i]
+            if level == 0.0 { continue }
+            let x = (i.to_f32() + 0.5) * step
+            let color = ui.Color.mix_srgb(ink(DARK_RED), ink(RED), level)
+            let to = 1.0 + level * (BLOOD_HEIGHT - step)
+            c.line(.{ x, y: 0.0 }, .{ x, y: to }, ui.canvas.StrokeStyle { width: step * 0.62, ink: color, caps: ui.CAP_ROUND })
+        }
+    }
+}
+
+fn songs(s: State, mut v: ui.View<Msg>, width: f32) {
+    let now = s.queue.current()
+    if s.shown.is_empty() {
+        let dim = v.style(ui.Style { color: .Some(ink(DIM)), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.text("why", if s.songs.is_empty() { "No MP3 files in ${s.folder}" } else { "No song matches" }, dim)
+        }
+        return
+    }
+    v.scroll("songs", ui.Box { h: .Fill, pad: ui.Insets.xy(SIDE - 12.0, 8.0) }) { mut v =>
+        // The rows stay as they are until this changes, however often the rest is drawn.
+        let rev = (s.search.rev << 40) | (((now ?? 0xff_fffe) + 1) << 16) | (width.to_u64() & 0xffff)
+        v.col_rev("rows", rev, ui.Box { gap: 2.0 }) { mut v =>
+            for i in s.shown { song_row(s.songs[i], i, now == .Some(i), mut v, width - SIDE * 2.0) }
+        }
+    }
+}
+
+fn song_row(song: library.Song, i: u64, is_now: bool, mut v: ui.View<Msg>, width: f32) {
+    let row = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0)
+        radius: 6.0
+        bg: .Some(if is_now { ui.Color.from_rgb(RED, 0.16) } else { ui.Color.clear() })
+        hover_bg: .Some(ui.Color.from_rgb(RED, if is_now { 0.22 } else { 0.08 }))
+    })
+    let artist_width = std.f32.min(width * 0.35, 320.0)
+    v.row_ix(i, ui.Box { gap: GAP, align: .Center, style: row }) { mut v =>
+        v.on_click(.Pick { song: i })
+        let face = if is_now { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+        line(mut v, "title", song.title, width - artist_width - GAP, 14.0, face, ink(if is_now { RED } else { TEXT }))
+        line(mut v, "artist", song.artist, artist_width, 13.0, ui.FACE_REGULAR, ink(DIM))
+    }
+}
+
+fn controls(s: State, mut v: ui.View<Msg>, width: f32) {
+    let bar = v.style(ui.Style { bg: .Some(ink(PANEL)), pad: ui.Insets.xy(SIDE, 14.0) })
+    let small = v.style(ui.Style {
+        color: .Some(ink(DIM)), font: ui.Font { size_pt: 12.0, tabular_digits: true }
+    })
+    v.col("controls", ui.Box { gap: 10.0, style: bar }) { mut v =>
+        let length = s.status.length
+        let rate = std.num.max(s.status.sample_rate, 1).to_u64()
+        v.row("seek_row", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.text_box("at", clock(s.position() / rate), .Fixed { pt: 44.0 }, .Hug, small)
+            let part = if length == 0 { 0.0 } else { (s.position().to_f64() / length.to_f64()).to_f32() }
+            slider(mut v, "seek", "Position", part, width - SIDE * 2.0 - 112.0) { to, done => Msg.Scrub { to, done } }
+            v.text_box("length", clock(length / rate), .Fixed { pt: 44.0 }, .Hug, small)
+        }
+        v.row("buttons", ui.Box { align: .Center }) { mut v =>
+            now_playing(s, mut v, (width - SIDE * 2.0 - 252.0) / 2.0)
+            v.row("transport", ui.Box { w: .Fixed { pt: 252.0 }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+                icon_button(mut v, "shuffle", "Shuffle", .Shuffle, s.queue.shuffle, .Shuffle)
+                icon_button(mut v, "back", "Previous", .Back, true, .Back)
+                icon_button(mut v, "play", "Play or pause", if s.is_playing() { .Pause } else { .Play }, true, .PlayPause)
+                icon_button(mut v, "skip", "Next", .Skip, true, .Skip)
+                let one = s.queue.repeat is .One
+                icon_button(mut v, "repeat", "Repeat", if one { .RepeatOne } else { .Repeat }, !(s.queue.repeat is .Off), .Repeat)
+            }
+            v.row("sound", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
+                icon_button(mut v, "mute", "Mute", if s.muted { .Muted } else { .Speaker }, !s.muted, .Mute)
+                slider(mut v, "volume", "Volume", if s.muted { 0.0 } else { s.volume }, 110.0) { to, _done => Msg.Volume { to } }
+            }
+        }
+    }
+}
+
+fn now_playing(s: State, mut v: ui.View<Msg>, width: f32) {
+    let notice = s.notice()
+    let color = ink(if notice.is_empty() { DIM } else { RED })
+    v.col("now", ui.Box { w: .Fixed { pt: width }, gap: 3.0 }) { mut v =>
+        if s.queue.current() is .Some(i) {
+            line(mut v, "title", s.songs[i].title, width - GAP, 14.0, ui.FACE_SEMIBOLD, ink(TEXT))
+            line(mut v, "artist", if notice.is_empty() { s.songs[i].artist } else { notice }, width - GAP, 12.0, ui.FACE_REGULAR, color)
+        } else {
+            line(mut v, "title", "Pick a song", width - GAP, 14.0, ui.FACE_SEMIBOLD, ink(TEXT))
+        }
+    }
+}
+
+/// Minutes and seconds.
+pub fn clock(seconds: u64) -> str {
+    let rest = seconds % 60
+    if rest < 10 { "${seconds / 60}:0$rest" } else { "${seconds / 60}:$rest" }
+}

@@ -1,0 +1,30 @@
+namespace player
+
+/// The stretches as they stand from left to right, with those written right to left in brackets.
+fn shown(text: str) -> str {
+    let out = ""
+    for r in runs(text) {
+        let part = text[r.from..r.to]
+        out.push(if r.direction == .Right { "[$part]" } else { "<$part>" })
+    }
+    out
+}
+
+test "text splits where the direction changes" {
+    assert shown("Cry Me a River") == "<Cry Me a River>"
+    assert shown("Khallouni خلوني") == "<Khallouni >[خلوني]"
+    assert shown("Kafon ✪ CHA9شقشق ✪") == "<Kafon ✪ CHA9>[شقشق]< ✪>"
+    assert shown("قال إيه (النسخة اليابانية)") == "[قال إيه (النسخة اليابانية)]"
+    assert shown("قال إيه (النسخة)  Samira Said (Ver.)") == "<Samira Said (Ver.)>[قال إيه (النسخة)  ]"
+    assert shown("Song (ب) x") == "<Song (>[ب]<) x>"
+    assert shown("") == ""
+    assert shown("✪ ✪") == "<✪ ✪>"
+}
+
+test "no byte is lost" {
+    for text in ["a (ب) c", "ب 12 ج", "(ب) - x!", "x - ب!", "سميرة - Samira - سعيد"] {
+        let total: u64 = 0
+        for r in runs(text) { total += r.to - r.from }
+        assert total == text.len()
+    }
+}

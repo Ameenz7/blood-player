@@ -1,0 +1,90 @@
+/// ALSA as a `sound.Output`. Binds libasound directly, with no C file.
+namespace alsa
+
+pub shareable extern service Alsa {
+    fn open(mut pcm: u64, name: std.ffi.CStr, stream: i32, mode: i32) -> i32 = "snd_pcm_open";
+    fn set_params(pcm: Handle, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency_us: u32) -> i32
+        = "snd_pcm_set_params";
+    fn wait(pcm: Handle, timeout_ms: i32) -> i32 = "snd_pcm_wait";
+    fn avail_update(pcm: Handle) -> i64 = "snd_pcm_avail_update";
+    fn writei(pcm: Handle, @ptr samples: [f32], frames: u64) -> i64 = "snd_pcm_writei";
+    fn recover(pcm: Handle, error: i32, silent: i32) -> i32 = "snd_pcm_recover";
+    fn state(pcm: Handle) -> i32 = "snd_pcm_state";
+    fn start(pcm: Handle) -> i32 = "snd_pcm_start";
+    fn delay(pcm: Handle, mut frames: i64) -> i32 = "snd_pcm_delay";
+    fn nonblock(pcm: Handle, on: i32) -> i32 = "snd_pcm_nonblock";
+    fn drain(pcm: Handle) -> i32 = "snd_pcm_drain";
+    fn close(pcm: Handle) -> i32 = "snd_pcm_close";
+}
+
+@repr(transparent)
+@derive(Copy)
+pub struct Handle { priv raw: u64 }
+
+const PLAYBACK: i32 = 0
+const NONBLOCK: i32 = 1
+const FORMAT_FLOAT_LE: i32 = 14
+const ACCESS_RW_INTERLEAVED: i32 = 3
+const STATE_PREPARED: i32 = 2
+const STATE_RUNNING: i32 = 3
+const EAGAIN: i32 = 11
+const EPIPE: i32 = 32
+/// How much sound ALSA holds. A pause or seek is heard after this long.
+const LATENCY_US: u32 = 80000
+
+/// The system's default device. ALSA converts the sample rate if the device needs another.
+pub layer Default: sound.Output needs { Alsa } {
+    fn open(sample_rate: u32) -> sound.Stream fails { sound.OutputError } {
+        let raw: u64 = 0
+        check(Alsa.open(mut raw, c"default", PLAYBACK, NONBLOCK))?
+        let pcm = Handle { raw }
+        let code = Alsa.set_params(pcm, FORMAT_FLOAT_LE, ACCESS_RW_INTERLEAVED, 2, sample_rate, 1, LATENCY_US)
+        if code < 0 {
+            let _ = Alsa.close(pcm)
+            fail sound.OutputError { code }
+        }
+        sound.Stream { handle: raw }
+    }
+
+    fn wait(stream: sound.Stream, timeout_ms: i32) -> sound.Room fails { sound.OutputError } {
+        let pcm = Handle { raw: stream.handle }
+        let _ = Alsa.wait(pcm, timeout_ms)
+        // This also reports what went wrong while waiting.
+        let frames = Alsa.avail_update(pcm)
+        if frames >= 0 { return sound.Room { frames: frames.to_u64(), ran_dry: false } }
+        check(Alsa.recover(pcm, frames.to_i32(), 1))?
+        let again = Alsa.avail_update(pcm)
+        check(again.to_i32())?
+        sound.Room { frames: again.to_u64(), ran_dry: frames == -EPIPE.to_i64() }
+    }
+
+    fn write(stream: sound.Stream, samples: [f32]) -> u64 fails { sound.OutputError } {
+        let pcm = Handle { raw: stream.handle }
+        let wrote = Alsa.writei(pcm, samples, samples.len() / 2)
+        if wrote >= 0 { return wrote.to_u64() }
+        if wrote != -EAGAIN.to_i64() { check(Alsa.recover(pcm, wrote.to_i32(), 1))? }
+        0
+    }
+
+    fn start(stream: sound.Stream) {
+        let pcm = Handle { raw: stream.handle }
+        if Alsa.state(pcm) == STATE_PREPARED { let _ = Alsa.start(pcm) }
+    }
+
+    fn delay(stream: sound.Stream) -> u64 {
+        let pcm = Handle { raw: stream.handle }
+        let frames: i64 = 0
+        // ALSA notices that it ran dry only when asked for room. Until then `delay` stays above 0.
+        if Alsa.avail_update(pcm) < 0 || Alsa.state(pcm) != STATE_RUNNING || Alsa.delay(pcm, mut frames) < 0 { return 0 }
+        std.num.max(frames, 0).to_u64()
+    }
+
+    fn close(stream: sound.Stream) {
+        let pcm = Handle { raw: stream.handle }
+        let _ = Alsa.nonblock(pcm, 0)
+        if Alsa.state(pcm) == STATE_RUNNING { let _ = Alsa.drain(pcm) }
+        let _ = Alsa.close(pcm)
+    }
+}
+
+priv fn check(code: i32) fails { sound.OutputError } { if code < 0 { fail sound.OutputError { code } } }

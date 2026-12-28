@@ -1,0 +1,12 @@
+Package {
+    name: "demo"
+    version: "0.1.0"
+    entry: "demo.main"
+    deps: [
+        Dep { name: "sound", caps: [] }
+        Dep { name: "engine", caps: [] }
+        Dep { name: "spectrum", caps: [] }
+        Dep { name: "mp3", caps: [], allow_ffi: true }
+        Dep { name: "alsa", caps: [], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,66 @@
+/// Which song comes next. Songs are numbers here.
+namespace queue
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Off, All, One }
+
+pub struct Queue {
+    /// The songs in the order they were listed, and in the order they play.
+    priv listed: Vec<u64>
+    priv order: Vec<u64>
+    /// The place in `order`.
+    priv at: u64 = 0
+    pub shuffle: bool = false
+    pub repeat: Repeat = .Off
+    priv random: std.rand.Rng
+}
+
+pub fn Queue.new(seed: u64) -> Queue { Queue { listed: [], order: [], random: std.rand.seeded(seed) } }
+
+/// Plays `songs`, beginning with `first`, which is one of them.
+pub fn Queue.start(mut q: Queue, songs: Vec<u64>, first: u64) {
+    q.listed = songs.clone()
+    q.arrange(first)
+}
+
+pub fn Queue.set_shuffle(mut q: Queue, on: bool) {
+    q.shuffle = on
+    if q.current() is .Some(song) { q.arrange(song) }
+}
+
+pub fn Queue.current(q: Queue) -> Option<u64> { (try q.order.get(q.at)).ok() }
+
+/// Moves on when a song has ended. `.None` is the end of the queue.
+pub fn Queue.after_end(mut q: Queue) -> Option<u64> {
+    if q.repeat == .One { return q.current() }
+    if q.at + 1 >= q.order.len() && q.repeat == .Off { return .None }
+    q.skip()
+}
+
+/// Moves to the next song, and from the last to the first.
+pub fn Queue.skip(mut q: Queue) -> Option<u64> {
+    if q.order.is_empty() { return .None }
+    q.at = (q.at + 1) % q.order.len()
+    q.current()
+}
+
+/// Moves to the song before, and from the first to the last.
+pub fn Queue.back(mut q: Queue) -> Option<u64> {
+    if q.order.is_empty() { return .None }
+    q.at = (q.at + q.order.len() - 1) % q.order.len()
+    q.current()
+}
+
+/// Orders the songs so that `now` is the current one. Shuffled, it comes first, so that all others follow.
+fn Queue.arrange(mut q: Queue, now: u64) {
+    q.order = q.listed.clone()
+    q.at = q.order.find_index { s => s == now } ?? 0
+    if !q.shuffle || q.order.is_empty() { return }
+    q.order.swap(0, q.at)
+    q.at = 0
+    let left = q.order.len()
+    while left > 2 {
+        left -= 1
+        q.order.swap(left, 1 + q.random.below(left))
+    }
+}

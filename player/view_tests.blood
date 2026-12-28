@@ -1,0 +1,68 @@
+/// The window without a screen, and an engine whose threads do not run.
+namespace player
+
+fn on(p: engine.Player, mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.update(p, move msg, mut cmds)
+    move cmds
+}
+
+fn three_songs() -> State {
+    provide { std.sys.MemFs } {
+        for f in ["/m/A - One.mp3", "/m/B - Two.mp3", "/m/Three.mp3"] {
+            std.sys.Fs.make_dir_all("/m") ?? ()
+            std.sys.Fs.write(f, [1u8]) ?? ()
+        }
+        State.new(library.scan("/m"), "/m", 1)
+    }
+}
+
+test "the seek bar follows the pointer and seeks once, when let go" {
+    let p = engine.Player.new()
+    let s = three_songs()
+    let w = ui.Scene.open<Msg>(256, 960.0, 680.0)
+    let sh = ui.FakeShell {}
+    s.update(p, .Pick { song: 0 }, mut ui.Cmds.new<Msg>())
+    s.status.length = 1000000
+    s.status.sample_rate = 48000
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let grip = ui.key("root").child("controls").child("seek_row").child("seek").child("grip")
+    let r = w.rect_of(grip) ?? ui.Rect.zero()
+    assert r.w > 500.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Down { x: r.x + 100.0, y }, draw) { mut s, move m, move c => on(p, mut s, move m, move c) }
+    for x in [200.0f32, 300.0, r.w / 2.0] {
+        w.input_with(mut s, .Move { x: r.x + x, y: y - 40.0 }, draw) { mut s, move m, move c => on(p, mut s, move m, move c) }
+        let want = (x - KNOB / 2.0) / (r.w - KNOB)
+        assert std.f32.abs((s.scrub ?? 0.0) - want) < 0.001
+    }
+    assert s.target == .Some(0)
+    w.input_with(mut s, .Up { x: r.x + r.w / 2.0, y }, draw) { mut s, move m, move c => on(p, mut s, move m, move c) }
+    assert s.scrub is .None
+    let target = s.target ?? 0
+    assert target > 499000 && target < 501000
+}
+
+test "clicking a song plays it, among those the search shows" {
+    let p = engine.Player.new()
+    let s = three_songs()
+    s.search.set("t")
+    s.filter()
+    assert s.shown == [1, 2]
+    let w = ui.Scene.open<Msg>(256, 960.0, 680.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // The second of two rows.
+    let rows = w.rect_of(ui.key("root").child("songs").child("rows")) ?? ui.Rect.zero()
+    let at = (rows.x + 50.0, rows.y + rows.h - 10.0)
+    w.input_with(mut s, .Down { x: at.0, y: at.1 }, draw) { mut s, move m, move c => on(p, mut s, move m, move c) }
+    w.input_with(mut s, .Up { x: at.0, y: at.1 }, draw) { mut s, move m, move c => on(p, mut s, move m, move c) }
+    assert s.queue.current() == .Some(2)
+    s.update(p, .Skip, mut ui.Cmds.new<Msg>())
+    assert s.queue.current() == .Some(1)
+}
+
+test "times read as minutes and seconds" {
+    assert clock(0) == "0:00"
+    assert clock(65) == "1:05"
+    assert clock(3600) == "60:00"
+}

@@ -1,0 +1,44 @@
+/// How loud each range of pitches is, from real samples. Pure: it knows nothing about playback.
+namespace spectrum
+
+/// Samples looked at each time: 85 ms at 48 kHz, which is enough to tell low notes apart.
+pub const WINDOW: u64 = 4096
+const LOWEST_HZ: f32 = 50.0
+const HIGHEST_HZ: f32 = 16000.0
+/// A band this far below full scale is shown as empty.
+const FLOOR_DB: f32 = 70.0
+
+pub struct Analyzer { priv window: Vec<f32>, priv re: Vec<f32>, priv im: Vec<f32> }
+
+pub fn Analyzer.new() -> Analyzer {
+    Analyzer { window: audio.hann_window(WINDOW), re: std.Vec.filled(WINDOW, 0.0f32), im: std.Vec.filled(WINDOW, 0.0f32) }
+}
+
+/// Sets each of `bands` to 0 (silent) up to 1 (full scale). They go from low to high pitch, each as
+/// wide in octaves as the others. `samples` is mono and holds `WINDOW` samples.
+pub fn Analyzer.analyze(mut a: Analyzer, samples: [f32], sample_rate: u32, mut bands: [f32]) requires samples.len() == WINDOW {
+    for i in 0..WINDOW {
+        a.re[i] = samples[i] * a.window[i]
+        a.im[i] = 0.0
+    }
+    audio.fft_radix2_inplace(mut a.re, mut a.im, WINDOW)
+    let count = bands.len()
+    for b in 0..count {
+        let first = band_edge(b, count, sample_rate)
+        let last = std.num.max(band_edge(b + 1, count, sample_rate), first + 1)
+        let peak: f32 = 0.0
+        for k in first..std.num.min(last, WINDOW / 2) {
+            peak = std.f32.max(peak, a.re[k] * a.re[k] + a.im[k] * a.im[k])
+        }
+        // A full-scale sine gives a quarter of WINDOW, because the window halves it.
+        let level = peak.sqrt() / (WINDOW / 4).to_f32()
+        let db = 20.0 * std.f32.log10(std.f32.max(level, 0.000001))
+        bands[b] = std.f32.clamp(1.0 + db / FLOOR_DB, 0.0, 1.0)
+    }
+}
+
+/// The FFT bin where band `b` of `count` starts.
+fn band_edge(b: u64, count: u64, sample_rate: u32) -> u64 {
+    let hz = LOWEST_HZ * std.f32.pow(HIGHEST_HZ / LOWEST_HZ, b.to_f32() / count.to_f32())
+    std.num.max((hz * WINDOW.to_f32() / sample_rate.to_f32()).to_u64(), 1)
+}

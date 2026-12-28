@@ -1,0 +1,50 @@
+/// What the engine needs from a decoder and from the system's audio. Each format or audio system is a
+/// `layer` in its own package, so a new one changes nothing in the engine.
+///
+/// Samples are interleaved stereo `f32`. A frame is one sample for each side.
+namespace sound
+
+/// Decodes files. Called from the decoder thread, so it may block and allocate.
+pub shareable service Source {
+    fn open(path: str) -> Track fails { SourceError };
+    /// Fills `into` and returns how many frames it wrote. 0 is the end.
+    fn read(track: Track, mut into: [f32]) -> u64 fails { SourceError };
+    fn seek(track: Track, frame: u64) fails { SourceError };
+    /// `track` must not be used again.
+    fn close(track: Track);
+}
+
+/// Plays samples. Called from the playback thread: once a stream is open, only `wait` may block, and
+/// nothing may allocate.
+pub shareable service Output {
+    fn open(sample_rate: u32) -> Stream fails { OutputError };
+    /// Waits until there is room for more, or for `timeout_ms`.
+    fn wait(stream: Stream, timeout_ms: i32) -> Room fails { OutputError };
+    /// Takes what there is room for, and returns how many frames that was.
+    fn write(stream: Stream, samples: [f32]) -> u64 fails { OutputError };
+    /// Plays what was written even if the buffer is not full. For the end of a song.
+    fn start(stream: Stream);
+    /// How many written frames have not been heard yet.
+    fn delay(stream: Stream) -> u64;
+    /// Plays what is left, then closes. `stream` must not be used again.
+    fn close(stream: Stream);
+}
+
+/// An open file. `handle` belongs to the `Source` that made it.
+@derive(Copy)
+pub struct Track { pub handle: u64, pub channels: u32, pub sample_rate: u32, pub frames: u64 }
+
+/// An open output. `handle` belongs to the `Output` that made it.
+@derive(Copy)
+pub struct Stream { pub handle: u64 }
+
+/// `ran_dry` says that playback had stopped because nothing was written in time.
+@derive(Copy)
+pub struct Room { pub frames: u64, pub ran_dry: bool }
+
+@derive(Copy)
+pub enum SourceError { CannotOpen, Decode { code: i32 } }
+
+/// The audio system's own error code.
+@derive(Copy)
+pub struct OutputError { pub code: i32 }

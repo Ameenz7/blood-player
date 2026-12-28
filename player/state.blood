@@ -1,0 +1,230 @@
+namespace player
+
+pub const BARS: u64 = 56
+/// How much of the full height a bar falls in one tick.
+const FALL: f32 = 0.05
+const SEEK_STEP_SECONDS: u64 = 5
+const VOLUME_STEP: f32 = 0.05
+/// "Previous" starts the song again after this long.
+const RESTART_SECONDS: u64 = 3
+
+pub enum Msg {
+    Tick
+    /// Play this song, and then the others that are shown.
+    Pick { song: u64 }
+    PlayPause
+    Skip
+    Back
+    /// The seek bar is held at this part of the song, or was let go there.
+    Scrub { to: f32, done: bool }
+    SeekBy { forward: bool }
+    Volume { to: f32 }
+    VolumeBy { up: bool }
+    Mute
+    Shuffle
+    Repeat
+    Search { change: ui.FieldChange }
+    FocusSearch
+    LeaveSearch
+    Minimize
+    Maximize
+    Close
+}
+
+pub struct State {
+    pub folder: str
+    pub songs: Vec<library.Song>
+    /// The songs that match the search.
+    pub shown: Vec<u64>
+    pub search: ui.TextField = ui.TextField {}
+    pub queue: queue.Queue
+    pub status: engine.Status
+    pub paused: bool = false
+    pub volume: f32 = 0.8
+    pub muted: bool = false
+    /// Where the seek bar is held.
+    pub scrub: Option<f32> = .None
+    /// The frame a seek goes to, until it is heard.
+    pub target: Option<u64> = .None
+    pub bars: Vec<f32>
+    /// Whether the window can be shown.
+    pub ready: bool = false
+    /// Whether the window has no title bar but ours.
+    pub framed: bool = false
+    /// Why the song before was skipped, until another is played.
+    priv problem: str = ""
+    /// Songs in a row that could not be played.
+    priv failures: u64 = 0
+    priv analyzer: spectrum.Analyzer
+    priv recent: Vec<f32>
+    priv levels: Vec<f32>
+}
+
+pub fn State.new(move songs: Vec<library.Song>, folder: str, seed: u64) -> State {
+    let shown: Vec<u64> = []
+    for i in 0..songs.len() { shown.push(i) }
+    State {
+        folder: folder.clone()
+        songs
+        shown
+        queue: queue.Queue.new(seed)
+        status: engine.Status { state: .Idle, position: 0, length: 0, sample_rate: 0, underruns: 0, output_error: 0 }
+        bars: std.Vec.filled(BARS, 0.0f32)
+        analyzer: spectrum.Analyzer.new()
+        recent: std.Vec.filled(spectrum.WINDOW, 0.0f32)
+        levels: std.Vec.filled(BARS, 0.0f32)
+    }
+}
+
+pub fn State.update(mut s: State, p: engine.Player, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Tick => s.tick(p)
+        .Pick { song } => {
+            s.queue.start(s.shown, song)
+            s.failures = 0
+            s.play(p, .Some(song))
+        }
+        .PlayPause => {
+            if s.queue.current() is .None {
+                if !s.shown.is_empty() {
+                    let first = s.shown[0]
+                    s.queue.start(s.shown, first)
+                    s.play(p, .Some(first))
+                }
+            } else if s.status.state is .Ended | .Failed {
+                s.play(p, s.queue.current())
+            } else {
+                s.paused = !s.paused
+                p.pause(s.paused)
+            }
+        }
+        .Skip => { let next = s.queue.skip(); s.play(p, next) }
+        .Back => {
+            if s.position() > RESTART_SECONDS * s.status.sample_rate.to_u64() {
+                s.seek(p, 0)
+            } else {
+                let before = s.queue.back()
+                s.play(p, before)
+            }
+        }
+        .Scrub { to, done } => {
+            if done {
+                s.scrub = .None
+                s.seek(p, (to.to_f64() * s.status.length.to_f64()).to_u64())
+            } else {
+                s.scrub = .Some(to)
+            }
+        }
+        .SeekBy { forward } => {
+            let step = SEEK_STEP_SECONDS * s.status.sample_rate.to_u64()
+            let now = s.position()
+            s.seek(p, if forward { now + step } else { now - std.num.min(step, now) })
+        }
+        .Volume { to } => s.set_volume(p, to)
+        .VolumeBy { up } => s.set_volume(p, s.volume + if up { VOLUME_STEP } else { -VOLUME_STEP })
+        .Mute => {
+            s.muted = !s.muted
+            p.set_volume(if s.muted { 0.0 } else { s.volume })
+        }
+        .Shuffle => s.queue.set_shuffle(!s.queue.shuffle)
+        .Repeat => s.queue.repeat = match s.queue.repeat { .Off => .All, .All => .One, .One => .Off }
+        .Search { change } => {
+            let _ = s.search.apply_change(change)
+            s.filter()
+        }
+        .FocusSearch => cmds.focus(search_id())
+        .LeaveSearch => {
+            s.search.set("")
+            s.filter()
+            cmds.focus(ui.NO_KEY)
+        }
+        .Close => cmds.quit()
+        // `main` does these.
+        .Minimize | .Maximize => { }
+    }
+}
+
+/// The frame to show: where the seek bar is held, where a seek goes, or what is heard.
+pub fn State.position(s: State) -> u64 {
+    if s.scrub is .Some(to) { return (to.to_f64() * s.status.length.to_f64()).to_u64() }
+    std.num.min(s.target ?? s.status.position, s.status.length)
+}
+
+/// What went wrong, or nothing.
+pub fn State.notice(s: State) -> str {
+    if s.status.output_error != 0 { "No sound output. Trying again…" } else { s.problem.clone() }
+}
+
+pub fn State.is_playing(s: State) -> bool { !s.paused && s.status.state is .Playing | .Loading }
+
+/// Whether the window changes by itself.
+pub fn State.is_moving(s: State) -> bool {
+    s.is_playing() || s.status.state is .Loading || s.bars.any { b => b > 0.0 }
+}
+
+fn State.play(mut s: State, p: engine.Player, song: Option<u64>) {
+    let .Some(i) = song else { return }
+    p.load(s.songs[i].path)
+    p.set_volume(if s.muted { 0.0 } else { s.volume })
+    s.paused = false
+    s.problem = ""
+    p.pause(false)
+    s.scrub = .None
+    s.target = .Some(0)
+    s.status = p.status()
+}
+
+fn State.seek(mut s: State, p: engine.Player, frame: u64) {
+    if s.status.state is .Idle | .Failed || s.status.length == 0 { return }
+    let to = std.num.min(frame, s.status.length)
+    p.seek(to)
+    s.target = .Some(to)
+    s.status = p.status()
+}
+
+fn State.set_volume(mut s: State, p: engine.Player, to: f32) {
+    s.volume = std.f32.clamp(to, 0.0, 1.0)
+    s.muted = false
+    p.set_volume(s.volume)
+}
+
+fn State.tick(mut s: State, p: engine.Player) {
+    let before = s.status.state
+    s.status = p.status()
+    if !(s.status.state is .Loading) { s.target = .None }
+    if s.status.state is .Playing { s.failures = 0 }
+    if s.status.state != before {
+        match s.status.state {
+            .Ended => { let next = s.queue.after_end(); s.play(p, next) }
+            .Failed => {
+                if s.queue.current() is .Some(i) { s.problem = "Cannot play ${s.songs[i].title}" }
+                s.failures += 1
+                // Not forever, if no song can be played.
+                if s.failures < s.songs.len() && !(s.queue.repeat is .One) {
+                    let problem = s.problem.clone()
+                    let next = s.queue.after_end()
+                    s.play(p, next)
+                    s.problem = problem
+                }
+            }
+            _ => { }
+        }
+    }
+    s.update_bars(p)
+}
+
+/// Bars rise at once and fall slowly.
+fn State.update_bars(mut s: State, p: engine.Player) {
+    if s.status.state is .Playing && s.status.sample_rate > 0 {
+        p.recent_sound(mut s.recent)
+        s.analyzer.analyze(s.recent, s.status.sample_rate, mut s.levels)
+    } else {
+        for i in 0..BARS { s.levels[i] = 0.0 }
+    }
+    for i in 0..BARS { s.bars[i] = std.f32.max(s.levels[i], std.f32.max(s.bars[i] - FALL, 0.0)) }
+}
+
+fn State.filter(mut s: State) {
+    s.shown.clear()
+    for i in 0..s.songs.len() { if s.songs[i].matches(s.search.value) { s.shown.push(i) } }
+}

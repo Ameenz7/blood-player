@@ -1,0 +1,51 @@
+namespace queue
+
+fn five() -> Queue {
+    let q = Queue.new(7)
+    q.start([10, 11, 12, 13, 14], 12)
+    q
+}
+
+test "it plays on in order and stops at the end" {
+    let q = five()
+    assert q.current() == .Some(12)
+    assert q.after_end() == .Some(13)
+    assert q.after_end() == .Some(14)
+    assert q.after_end() is .None
+    assert q.current() == .Some(14)
+    assert q.skip() == .Some(10)
+    assert q.back() == .Some(14)
+}
+
+test "repeat" {
+    let q = five()
+    q.repeat = .One
+    assert q.after_end() == .Some(12)
+    assert q.skip() == .Some(13)
+    q.repeat = .All
+    assert q.after_end() == .Some(14)
+    assert q.after_end() == .Some(10)
+}
+
+test "shuffle keeps the song, plays each one once, and can be undone" (seed: u64) {
+    let q = Queue.new(seed)
+    q.start([10, 11, 12, 13, 14], 12)
+    q.set_shuffle(true)
+    assert q.current() == .Some(12)
+    let seen: Vec<u64> = [12]
+    while q.after_end() is .Some(s) { seen.push(s) }
+    seen.sort()
+    assert seen == [10, 11, 12, 13, 14]
+    let last = q.current() ?? 0
+    q.set_shuffle(false)
+    assert q.current() == .Some(last)
+    if last < 14 { assert q.skip() == .Some(last + 1) }
+}
+
+test "an empty queue has nothing" {
+    let q = Queue.new(1)
+    assert q.current() is .None
+    assert q.skip() is .None
+    assert q.back() is .None
+    assert q.after_end() is .None
+}

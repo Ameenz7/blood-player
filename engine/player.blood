@@ -1,0 +1,174 @@
+/// Plays one song at a time on two threads of its own: `decode_loop` fills a ring buffer and `play_loop`
+/// empties it into the audio output. The app runs both beside itself and shares a `Player` with them:
+///
+///     let player = engine.Player.new()
+///     scope {
+///         let decoding = fork { engine.decode_loop(player) }
+///         let playing = fork { engine.play_loop(player) }
+///         player.load("song.mp3")
+///         // ...
+///         player.quit()
+///         decoding.join_ok()
+///         playing.join_ok()
+///     }
+///
+/// Controls return at once. Use them from one thread.
+namespace engine
+
+/// Frames decoded ahead: 1.4 s at 48 kHz.
+const RING_FRAMES: u64 = 65536
+/// Mono frames kept for `recent_sound`. It must hold what is asked for and what the output has queued.
+const TAP_FRAMES: u64 = 16384
+/// The end of a song that is not decoded that far yet.
+const NOT_YET: u64 = 0xffff_ffff_ffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Nothing was loaded yet.
+    Idle
+    /// A song or a seek was asked for and is not heard yet.
+    Loading
+    Playing
+    Paused
+    /// The song played to its end.
+    Ended
+    /// The file cannot be played.
+    Failed
+}
+
+@derive(Copy)
+pub struct Status {
+    pub state: State
+    /// The frame being heard, and how many the song has.
+    pub position: u64
+    pub length: u64
+    pub sample_rate: u32
+    /// How often the output ran dry in the middle of a song.
+    pub underruns: u64
+    /// Why there is no audio output, or 0. It is tried again until it works.
+    pub output_error: i32
+}
+
+/// Everything the threads share.
+pub struct Player {
+    priv ring: Ring
+    /// End the sleep of a thread.
+    priv wake_decoder: std.sync.Semaphore
+    priv wake_player: std.sync.Semaphore
+
+    // Set by the app. Each load and seek gets the next ticket, and the threads report which one they are at.
+    priv request: Request
+    priv paused: std.sync.Atomic<bool>
+    priv quitting: std.sync.Atomic<bool>
+    priv volume: std.sync.Atomic<u32>
+
+    // Set by the decoder thread. `version` is odd while the others change.
+    priv version: std.sync.Atomic<u64>
+    priv ticket: std.sync.Atomic<u64>
+    priv start: std.sync.Atomic<u64>
+    priv base: std.sync.Atomic<u64>
+    priv length: std.sync.Atomic<u64>
+    priv sample_rate: std.sync.Atomic<u32>
+    priv end: std.sync.Atomic<u64>
+    priv failed: std.sync.Atomic<u64>
+
+    // Set by the playback thread.
+    priv live: std.sync.Atomic<u64>
+    priv finished: std.sync.Atomic<u64>
+    priv position: std.sync.Atomic<u64>
+    priv underruns: std.sync.Atomic<u64>
+    priv output_error: std.sync.Atomic<i32>
+    /// What was played last, before the volume, and up to where it has been heard.
+    priv tap: Vec<std.sync.Atomic<u32>>
+    priv heard: std.sync.Atomic<u64>
+}
+
+pub fn Player.new() -> Player {
+    Player {
+        ring: Ring.new(RING_FRAMES)
+        wake_decoder: std.sync.Semaphore.new(0)
+        wake_player: std.sync.Semaphore.new(0)
+        request: Request.new()
+        paused: std.sync.Atomic.new(false)
+        quitting: std.sync.Atomic.new(false)
+        volume: std.sync.Atomic.new(1.0f32.to_bits())
+        version: std.sync.Atomic.new(0u64)
+        ticket: std.sync.Atomic.new(0u64)
+        start: std.sync.Atomic.new(0u64)
+        base: std.sync.Atomic.new(0u64)
+        length: std.sync.Atomic.new(0u64)
+        sample_rate: std.sync.Atomic.new(0u32)
+        end: std.sync.Atomic.new(NOT_YET)
+        failed: std.sync.Atomic.new(0u64)
+        live: std.sync.Atomic.new(0u64)
+        finished: std.sync.Atomic.new(0u64)
+        position: std.sync.Atomic.new(0u64)
+        underruns: std.sync.Atomic.new(0u64)
+        output_error: std.sync.Atomic.new(0i32)
+        tap: std.Vec.zeroed_atomic_u32(TAP_FRAMES)
+        heard: std.sync.Atomic.new(0u64)
+    }
+}
+
+/// Starts `path` in place of the current song. It plays unless the player is paused.
+pub fn Player.load(p: Player, path: str) {
+    p.request.load(path)
+    p.wake_decoder.release(1)
+}
+
+/// Jumps in the current song, also after its end.
+pub fn Player.seek(p: Player, frame: u64) {
+    p.request.seek(frame)
+    p.wake_decoder.release(1)
+}
+
+pub fn Player.pause(p: Player, paused: bool) {
+    p.paused.store(paused, .SeqCst)
+    p.wake_player.release(1)
+}
+
+/// From 0 to 1, in even steps to the ear.
+pub fn Player.set_volume(p: Player, volume: f32) {
+    let v = std.f32.clamp(volume, 0.0, 1.0)
+    p.volume.store((v * v * v).to_bits(), .Relaxed)
+}
+
+/// Ends both loops.
+pub fn Player.quit(p: Player) {
+    p.quitting.store(true, .SeqCst)
+    p.wake_decoder.release(1)
+    p.wake_player.release(1)
+}
+
+pub fn Player.status(p: Player) -> Status {
+    let asked = p.request.last_ticket()
+    let state = if asked == 0 { State.Idle }
+        else if p.failed.load(.SeqCst) == asked { State.Failed }
+        else if p.finished.load(.SeqCst) == asked { State.Ended }
+        else if p.live.load(.SeqCst) != asked { State.Loading }
+        else if p.paused.load(.SeqCst) { State.Paused }
+        else { State.Playing }
+    Status {
+        state
+        position: p.position.load(.Relaxed)
+        length: p.length.load(.Relaxed)
+        sample_rate: p.sample_rate.load(.Relaxed)
+        underruns: p.underruns.load(.Relaxed)
+        output_error: p.output_error.load(.Relaxed)
+    }
+}
+
+/// Fills `into` with the mono samples heard last, before the volume. For a spectrum.
+pub fn Player.recent_sound(p: Player, mut into: [f32]) requires into.len() <= TAP_FRAMES / 2 {
+    let count = into.len()
+    // Before the first `count` samples this wraps around to cells that are still 0.
+    let from = p.heard.load(.Acquire) + TAP_FRAMES - count
+    for i in 0..count { into[i] = std.f32.from_bits(p.tap[(from + i) & (TAP_FRAMES - 1)].load(.Relaxed)) }
+}
+
+/// Sleeps until `wake` is released, at most `ms`.
+fn sleep_until(wake: std.sync.Semaphore, ms: i64) {
+    let _ = wake.acquire_timeout(1, std.time.millis(ms))
+    // One turn answers every call so far.
+    while wake.try_acquire_one() { }
+}
